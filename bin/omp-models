@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ORCH_HOME="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+ROUTES_FILE="${HERDR_ORCH_ROUTES:-$ORCH_HOME/config/routes.tsv}"
+
+usage() {
+  cat <<'TXT'
+Usage:
+  omp-models list [pattern]      List models OMP says are available
+  omp-models find <pattern>      Case-insensitive filter of available models
+  omp-models roles               Show configured OMP modelRoles
+  omp-models resolve <role>      Resolve an OMP role to model + thinking
+  omp-models route <lane>        Resolve a lane to role/model/thinking JSON
+  omp-models auto <prompt>       Best-effort shell fallback lane classifier
+  omp-models lanes               Show configured orchestration lanes
+
+Notes:
+  - The parent AI should normally classify the task and pass --lane explicitly.
+  - `auto` exists for direct/manual script use and is intentionally conservative.
+  - OMP modelRoles are the source of truth for the concrete model behind a role.
+
+Examples:
+  omp-models find gemini
+  omp-models roles
+  omp-models resolve slow
+  omp-models route hard
+  omp-models auto "Find why these queue jobs are duplicated intermittently"
+TXT
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Error: required command not found: $1" >&2
+    exit 127
+  }
+}
+
+need omp
+need jq
+
+catalog() {
+  # OMP has changed model-listing surfaces across releases. Feature-probe
+  # rather than pinning the orchestrator to one CLI shape.
+  if omp --help 2>&1 | grep -q -- '--list-models'; then
+    omp --list-models
+    return
+  fi
+
+  if omp models --help >/dev/null 2>&1; then
+    omp models
+    return
+  fi
+
+  echo "Error: this OMP build exposes no model-list command understood by omp-models." >&2
+  exit 2
+}
+
+configured_role() {
+  local role="$1"
+  local json
+
+  if json="$(omp config get modelRoles --json 2>/dev/null)"; then
+    jq -r --arg role "$role" '.value[$role] // empty' <<<"$json"
+  fi
+}
+
+split_selector() {
+  local selector="$1"
+  local default_effort="${2:-}"
+  local model="$selector"
+  local effort="$default_effort"
+
+  if [[ "$selector" =~ :(off|auto|minimal|low|medium|high|xhigh|max)$ ]]; then
+    effort="${BASH_REMATCH[1]}"
+    model="${selector%:*}"
+  fi
+
+  jq -cn \
+    --arg model "$model" \
+    --arg thinking "$effort" \
+    '{model:$model, thinking:$thinking}'
+}
+
+route_row() {
+  local lane="$1"
+  awk -F '\t' -v lane="$lane" '!/^#/ && $1 == lane {print; exit}' "$ROUTES_FILE"
+}
+
+# This is only a fallback for direct shell use. An AI agent using SKILL.md
+# should make the semantic routing decision itself and pass --lane explicitly.
+auto_lane() {
+  local prompt="${1:-}"
+  local text
+  text="$(printf '%s' "$prompt" | tr '[:upper:]' '[:lower:]')"
+
+  # Specialized task shapes win before generic difficulty scoring.
+  if grep -Eq '(^|[^a-z])(screenshot|image|visual inspection|pixel|ocr|look at (this|the) (ui|screen|image))([^a-z]|$)' <<<"$text"; then
+    printf 'vision\n'; return
+  fi
+
+  if grep -Eq '(code review|review (the )?(current )?diff|independent review|second opinion|audit (the )?(code|implementation)|find regressions)' <<<"$text"; then
+    printf 'review\n'; return
+  fi
+
+  if grep -Eq '(commit message|write (a )?commit|changelog entry|summari[sz]e changes for commit)' <<<"$text"; then
+    printf 'commit\n'; return
+  fi
+
+  if grep -Eq '(implementation plan|write (a )?plan|planning task|decompose (this|the) task|architecture proposal|technical plan)' <<<"$text"; then
+    printf 'plan\n'; return
+  fi
+
+  if grep -Eq '(ui/ux|user interface design|design (the|a) (page|screen|component)|visual design|layout and styling)' <<<"$text"; then
+    printf 'design\n'; return
+  fi
+
+  # Difficult/expensive reasoning indicators.
+  if grep -Eq '(root cause|race condition|deadlock|concurren|intermittent|flaky|distributed|architecture|migration|data corrupt|security issue|memory leak|performance bottleneck|risky refactor|multiple subsystems|cross[- ]cutting|unknown cause|complex bug)' <<<"$text"; then
+    printf 'hard\n'; return
+  fi
+
+  # Tiny bounded facts.
+  if (( ${#prompt} <= 220 )) && grep -Eq '(current (git )?branch|branch name|what branch|pwd|current directory|what version|git status|one[- ]line|single value)' <<<"$text"; then
+    printf 'tiny\n'; return
+  fi
+
+  # Bounded read/search/summarize work.
+  if grep -Eq '(^|[^a-z])(find|locate|where is|where are|search|list|summari[sz]e|identify|explain briefly|inspect)([^a-z]|$)' <<<"$text"; then
+    printf 'fast\n'; return
+  fi
+
+  printf 'standard\n'
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  list)
+    pattern="${1:-}"
+    if [[ -z "$pattern" ]]; then
+      catalog
+    else
+      catalog | grep -i -- "$pattern" || true
+    fi
+    ;;
+
+  find)
+    pattern="${1:?Usage: omp-models find <pattern>}"
+    catalog | grep -i -- "$pattern" || true
+    ;;
+
+  roles)
+    omp config get modelRoles --json 2>/dev/null | jq '.value' || printf '{}\n'
+    ;;
+
+  resolve)
+    role="${1:?Usage: omp-models resolve <role>}"
+    selector="$(configured_role "$role")"
+
+    # Role aliases such as pi/smol are resolved natively by OMP. This also
+    # preserves OMP's built-in role fallback behavior when no concrete model
+    # has been pinned in modelRoles.
+    if [[ -z "$selector" ]]; then
+      selector="pi/$role"
+    fi
+
+    split_selector "$selector"
+    ;;
+
+  lanes)
+    awk -F '\t' '!/^#/ && NF >= 3 { printf "%-10s role=%-10s thinking=%s\n", $1, $2, $3 }' "$ROUTES_FILE"
+    ;;
+
+  route)
+    lane="${1:?Usage: omp-models route <lane>}"
+    row="$(route_row "$lane")"
+
+    if [[ -z "$row" ]]; then
+      echo "Error: unknown lane: $lane" >&2
+      echo "Available lanes:" >&2
+      awk -F '\t' '!/^#/ && NF >= 3 {print "  " $1}' "$ROUTES_FILE" >&2
+      exit 2
+    fi
+
+    IFS=$'\t' read -r _ role default_effort <<<"$row"
+    selector="$(configured_role "$role")"
+
+    if [[ -z "$selector" ]]; then
+      selector="pi/$role"
+    fi
+
+    resolved="$(split_selector "$selector" "$default_effort")"
+
+    jq -cn \
+      --arg lane "$lane" \
+      --arg role "$role" \
+      --argjson resolved "$resolved" \
+      '{lane:$lane, role:$role, model:$resolved.model, thinking:$resolved.thinking}'
+    ;;
+
+  auto)
+    prompt="${*:-}"
+    [[ -n "$prompt" ]] || { echo "Usage: omp-models auto <prompt>" >&2; exit 2; }
+    lane="$(auto_lane "$prompt")"
+    row="$(route_row "$lane")"
+    IFS=$'\t' read -r _ role default_effort <<<"$row"
+    selector="$(configured_role "$role")"
+    [[ -n "$selector" ]] || selector="pi/$role"
+    resolved="$(split_selector "$selector" "$default_effort")"
+    jq -cn \
+      --arg lane "$lane" \
+      --arg role "$role" \
+      --arg source "shell-fallback" \
+      --argjson resolved "$resolved" \
+      '{lane:$lane, role:$role, model:$resolved.model, thinking:$resolved.thinking, source:$source}'
+    ;;
+
+  help|-h|--help)
+    usage
+    ;;
+
+  *)
+    echo "Unknown command: $cmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

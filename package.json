@@ -1,0 +1,44 @@
+{
+  "name": "@sfsajid91/omp-orchestrator",
+  "version": "0.1.0",
+  "description": "Multi-agent orchestration for Oh My Pi (OMP) using Herdr terminal workspaces",
+  "keywords": [
+    "omp-plugin",
+    "pi-package",
+    "pi",
+    "herdr",
+    "orchestrator",
+    "multi-agent",
+    "subagents"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "skills",
+    "config",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target bun",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "pi": {
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

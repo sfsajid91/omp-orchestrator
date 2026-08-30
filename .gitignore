@@ -1,0 +1,4 @@
+node_modules/
+*.log
+graphify-out/
+.DS_Store

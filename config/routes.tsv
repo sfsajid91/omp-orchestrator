@@ -1,0 +1,10 @@
+# lane	role	thinking
+tiny	tiny	low
+fast	smol	low
+standard	task	medium
+hard	slow	high
+plan	plan	high
+vision	vision	medium
+review	advisor	high
+design	designer	medium
+commit	commit	low

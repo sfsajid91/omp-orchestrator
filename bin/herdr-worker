@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ORCH_HOME="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+MODEL_TOOL="$SCRIPT_DIR/omp-models"
+
+LANE="auto"
+ROLE=""
+MODEL=""
+THINKING=""
+TITLE=""
+NAME=""
+CWD="$PWD"
+TIMEOUT=300000
+START_TIMEOUT=30000
+LINES=240
+CLOSE=false
+RAW=false
+SAVE_SESSION=false
+DRY_RUN=false
+PROMPT=""
+
+usage() {
+  cat <<'TXT'
+Usage:
+  herdr-worker [options] "prompt"
+
+Routing precedence:
+  explicit --model > explicit --role > explicit --lane > automatic lane
+
+Routing options:
+      --lane LANE          auto|tiny|fast|standard|hard|plan|vision|review|design|commit
+      --role ROLE          Override lane's OMP role
+  -m, --model MODEL        Exact model selector; wins over role/lane
+      --thinking LEVEL     Override routed/configured thinking level
+      --dry-run            Print selected route/title and do not spawn
+
+Worker options:
+      --title TEXT         Herdr tab title. AI callers should always provide this.
+  -n, --name NAME          Optional Herdr agent name; generated when omitted
+  -c, --cwd PATH           Worker cwd (default: current directory)
+  -t, --timeout MS         Prompt wait timeout (default: 120000)
+      --start-timeout MS   Agent startup timeout (default: 30000)
+  -l, --lines N            Terminal lines inspected for result (default: 240)
+      --close              Close the worker tab after returning the result
+      --raw                Print raw worker terminal transcript
+      --save-session       Allow OMP to save the session
+  -h, --help               Show help
+
+Examples:
+  herdr-worker --title "check branch" "What branch are we on?"
+  herdr-worker --lane fast --title "locate auth" "Find where auth middleware is defined."
+  herdr-worker --lane hard --title "debug queue race" "Find the root cause of this race condition."
+  herdr-worker --model google-antigravity/gemini-3.7-flash --thinking low --title "quick scan" "Inspect this file."
+  herdr-worker --dry-run --title "review auth" "Review the current diff for auth regressions."
+TXT
+}
+
+sanitize_agent_name() {
+  local input="$1"
+  local base
+  base="$(printf '%s' "$input" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//; s/-+/-/g')"
+  [[ "$base" =~ ^[a-z] ]] || base="worker-$base"
+  base="${base:0:20}"
+  printf '%s-%04x\n' "$base" "$(( RANDOM % 65536 ))"
+}
+
+default_title() {
+  local input="$1"
+  local title
+  title="$(printf '%s' "$input" \
+    | tr '\n\t' '  ' \
+    | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' \
+    | cut -c1-52)"
+  [[ -n "$title" ]] || title="delegated worker"
+  printf '%s\n' "$title"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --lane) LANE="${2:?Missing lane}"; shift 2 ;;
+    --role) ROLE="${2:?Missing role}"; shift 2 ;;
+    -m|--model) MODEL="${2:?Missing model}"; shift 2 ;;
+    --thinking) THINKING="${2:?Missing thinking level}"; shift 2 ;;
+    --title) TITLE="${2:?Missing title}"; shift 2 ;;
+    -n|--name) NAME="${2:?Missing name}"; shift 2 ;;
+    -c|--cwd) CWD="${2:?Missing cwd}"; shift 2 ;;
+    -t|--timeout) TIMEOUT="${2:?Missing timeout}"; shift 2 ;;
+    --start-timeout) START_TIMEOUT="${2:?Missing startup timeout}"; shift 2 ;;
+    -l|--lines) LINES="${2:?Missing line count}"; shift 2 ;;
+    --close) CLOSE=true; shift ;;
+    --raw) RAW=true; shift ;;
+    --save-session) SAVE_SESSION=true; shift ;;
+    --dry-run) DRY_RUN=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *)
+      if [[ -z "$PROMPT" ]]; then PROMPT="$1"; else PROMPT+=" $1"; fi
+      shift
+      ;;
+  esac
+done
+
+[[ -n "$PROMPT" ]] || { echo "Error: prompt required." >&2; usage >&2; exit 2; }
+command -v jq >/dev/null 2>&1 || { echo "Error: jq not found." >&2; exit 127; }
+[[ -x "$MODEL_TOOL" ]] || { echo "Error: model helper not executable: $MODEL_TOOL" >&2; exit 1; }
+
+case "$THINKING" in
+  ""|off|auto|minimal|low|medium|high|xhigh|max) ;;
+  *) echo "Error: invalid thinking level: $THINKING" >&2; exit 2 ;;
+esac
+
+TITLE="${TITLE:-$(default_title "$PROMPT")}"
+NAME="${NAME:-$(sanitize_agent_name "$TITLE")}"
+
+[[ "$NAME" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || { echo "Error: invalid Herdr agent name: $NAME" >&2; exit 2; }
+
+ROUTE_SOURCE=""
+SELECTED_LANE=""
+SELECTED_ROLE=""
+
+# Resolve route. Explicit model > explicit role > explicit lane > automatic lane.
+if [[ -n "$MODEL" ]]; then
+  ROUTE_SOURCE="explicit-model"
+elif [[ -n "$ROLE" ]]; then
+  resolved="$($MODEL_TOOL resolve "$ROLE")"
+  MODEL="$(jq -r '.model' <<<"$resolved")"
+  [[ -n "$THINKING" ]] || THINKING="$(jq -r '.thinking // empty' <<<"$resolved")"
+  SELECTED_ROLE="$ROLE"
+  ROUTE_SOURCE="explicit-role"
+else
+  if [[ "$LANE" == "auto" ]]; then
+    resolved="$($MODEL_TOOL auto "$PROMPT")"
+    ROUTE_SOURCE="$(jq -r '.source // "auto"' <<<"$resolved")"
+  else
+    resolved="$($MODEL_TOOL route "$LANE")"
+    ROUTE_SOURCE="explicit-lane"
+  fi
+
+  SELECTED_LANE="$(jq -r '.lane' <<<"$resolved")"
+  SELECTED_ROLE="$(jq -r '.role' <<<"$resolved")"
+  MODEL="$(jq -r '.model' <<<"$resolved")"
+  [[ -n "$THINKING" ]] || THINKING="$(jq -r '.thinking // empty' <<<"$resolved")"
+fi
+
+ROUTE_JSON="$(jq -cn \
+  --arg title "$TITLE" \
+  --arg name "$NAME" \
+  --arg lane "$SELECTED_LANE" \
+  --arg role "$SELECTED_ROLE" \
+  --arg model "$MODEL" \
+  --arg thinking "$THINKING" \
+  --arg source "$ROUTE_SOURCE" \
+  '{title:$title,name:$name,lane:$lane,role:$role,model:$model,thinking:$thinking,source:$source}')"
+
+if [[ "$DRY_RUN" == true ]]; then
+  jq . <<<"$ROUTE_JSON"
+  exit 0
+fi
+
+[[ "${HERDR_ENV:-}" == "1" ]] || { echo "Error: run this from an agent inside Herdr (HERDR_ENV=1)." >&2; exit 1; }
+command -v herdr >/dev/null 2>&1 || { echo "Error: herdr not found." >&2; exit 127; }
+command -v omp >/dev/null 2>&1 || { echo "Error: omp not found." >&2; exit 127; }
+[[ -n "${HERDR_WORKSPACE_ID:-}" ]] || { echo "Error: HERDR_WORKSPACE_ID is unavailable." >&2; exit 1; }
+
+created="$(herdr tab create \
+  --workspace "$HERDR_WORKSPACE_ID" \
+  --cwd "$CWD" \
+  --label "$TITLE" \
+  --no-focus)"
+
+TAB_ID="$(jq -r '.result.tab.tab_id' <<<"$created")"
+PANE_ID="$(jq -r '.result.root_pane.pane_id' <<<"$created")"
+
+if [[ -z "$TAB_ID" || "$TAB_ID" == "null" || -z "$PANE_ID" || "$PANE_ID" == "null" ]]; then
+  echo "Error: Herdr did not return tab/root pane ids." >&2
+  exit 1
+fi
+
+OMP_ARGS=(--model "$MODEL")
+[[ -n "$THINKING" ]] && OMP_ARGS+=(--thinking "$THINKING")
+[[ "$SAVE_SESSION" == true ]] || OMP_ARGS+=(--no-session)
+
+# A newly-created tab can briefly exist before its root shell is fully ready on
+# some Herdr releases. Retry a bounded number of times instead of immediately
+# treating agent_pane_busy as a permanent startup failure.
+STARTED=false
+START_ERR=""
+for attempt in 1 2 3; do
+  err_file="$(mktemp)"
+  if herdr agent start "$NAME" \
+      --kind omp \
+      --pane "$PANE_ID" \
+      --timeout "$START_TIMEOUT" \
+      -- "${OMP_ARGS[@]}" >/dev/null 2>"$err_file"; then
+    STARTED=true
+    rm -f "$err_file"
+    break
+  fi
+  START_ERR="$(cat "$err_file")"
+  rm -f "$err_file"
+  sleep 0.35
+done
+
+if [[ "$STARTED" != true ]]; then
+  printf 'Error: failed to start OMP worker in tab %s.\n%s\n' "$TAB_ID" "$START_ERR" >&2
+  # Startup never produced a usable worker, so remove only the tab created by
+  # this invocation even though normal completed workers stay open by default.
+  herdr tab close "$TAB_ID" >/dev/null 2>&1 || true
+  exit 1
+fi
+
+# Herdr can report the OMP process ready before its first input turn is
+# consumable. Let that startup state settle before using agent prompt --wait.
+sleep 1.5
+WORKER_PROMPT=$(cat <<PROMPT_EOF
+You are an isolated delegated OMP worker. Work independently in the current repository.
+
+Task:
+$PROMPT
+
+Return only the useful result to the parent inside this exact final envelope:
+<HERDR_RESULT>
+...final result...
+</HERDR_RESULT>
+
+Do not use HERDR_RESULT tags before your final answer. Do not include routine tool chatter in the envelope. Be concise unless the task itself requires detail.
+PROMPT_EOF
+)
+
+PROMPT_ERR="$(mktemp)"
+if ! herdr agent prompt "$NAME" "$WORKER_PROMPT" --wait --timeout "$TIMEOUT" \
+    >/dev/null 2>"$PROMPT_ERR"; then
+  cat "$PROMPT_ERR" >&2
+  rm -f "$PROMPT_ERR"
+  herdr tab close "$TAB_ID" >/dev/null 2>&1 || true
+  exit 1
+fi
+rm -f "$PROMPT_ERR"
+OUTPUT="$(herdr agent read "$NAME" --source recent-unwrapped --lines "$LINES")"
+
+if [[ "$RAW" == true ]]; then
+  printf '%s\n' "$OUTPUT"
+else
+  RESULT="$(printf '%s\n' "$OUTPUT" | awk '
+    /<HERDR_RESULT>/ { capture=1; current=""; next }
+    /<\/HERDR_RESULT>/ { if (capture) final=current; capture=0; next }
+    capture { if (current != "") current=current "\n"; current=current $0 }
+    END { printf "%s", final }
+  ')"
+
+  if [[ -z "$RESULT" ]]; then
+    echo "Error: worker returned no HERDR_RESULT envelope." >&2
+    printf 'worker=%s tab=%s pane=%s lane=%s role=%s model=%s thinking=%s\n' \
+      "$NAME" "$TAB_ID" "$PANE_ID" "${SELECTED_LANE:-n/a}" "${SELECTED_ROLE:-n/a}" "$MODEL" "${THINKING:-default}" >&2
+    echo "Use: herdr agent read $NAME --source recent-unwrapped --lines $LINES" >&2
+    exit 3
+  fi
+
+  printf '%s\n' "$RESULT"
+fi
+
+if [[ "$CLOSE" == true ]]; then
+  herdr tab close "$TAB_ID" >/dev/null
+else
+  printf 'worker=%s tab=%s title=%q lane=%s role=%s model=%s thinking=%s route=%s\n' \
+    "$NAME" "$TAB_ID" "$TITLE" "${SELECTED_LANE:-n/a}" "${SELECTED_ROLE:-n/a}" "$MODEL" "${THINKING:-default}" "$ROUTE_SOURCE" >&2
+fi
