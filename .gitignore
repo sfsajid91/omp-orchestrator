@@ -1,4 +1,8 @@
 node_modules/
+dist/
 *.log
 graphify-out/
 .DS_Store
+.env
+.env.*
+coverage/

@@ -7,8 +7,8 @@ describe("herdr environment & integration", () => {
     expect(isHerdrAvailable()).toBe(true);
   });
 
-  it("lists active tabs when running in Herdr", () => {
-    const tabs = listTabs();
+  it("lists active tabs when running in Herdr", async () => {
+    const tabs = await listTabs();
     expect(Array.isArray(tabs)).toBe(true);
     expect(tabs.length).toBeGreaterThan(0);
     const currentTab = tabs.find((t) => t.tab_id === process.env.HERDR_TAB_ID);

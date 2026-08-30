@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createDefaultTitle, extractEnvelope, sanitizeAgentName } from "./envelope.js";
 import { resolveRoute } from "./models.js";
 import type { HerdrTab, SpawnWorkerOptions, WorkerResult } from "./types.js";
@@ -10,32 +10,40 @@ export function isHerdrAvailable(): boolean {
   return process.env.HERDR_ENV === "1" && Boolean(process.env.HERDR_WORKSPACE_ID);
 }
 
-function runHerdr(args: string[], timeout = 30000): { ok: boolean; stdout: string; stderr: string; error?: string } {
-  try {
-    const res = spawnSync("herdr", args, {
-      encoding: "utf-8",
-      timeout,
-    });
-    if (res.status === 0) {
-      return { ok: true, stdout: res.stdout.trim(), stderr: res.stderr.trim() };
-    }
-    return {
-      ok: false,
-      stdout: res.stdout?.trim() || "",
-      stderr: res.stderr?.trim() || "",
-      error: `herdr exited with code ${res.status}: ${res.stderr || res.stdout}`,
-    };
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, stdout: "", stderr: "", error: message };
-  }
+function runHerdr(
+  args: string[],
+  timeout = 30000,
+): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      "herdr",
+      args,
+      { encoding: "utf-8", timeout, maxBuffer: 10 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        const output = stdout.trim();
+        const diagnostics = stderr.trim();
+        if (!error) {
+          resolve({ ok: true, stdout: output, stderr: diagnostics });
+          return;
+        }
+        const detail = diagnostics || output || error.message;
+        const code = typeof error.code === "number" ? `herdr exited with code ${error.code}` : "herdr command failed";
+        resolve({
+          ok: false,
+          stdout: output,
+          stderr: diagnostics,
+          error: `${code}: ${detail}`,
+        });
+      },
+    );
+  });
 }
 
 /**
  * Lists all active tabs in the current Herdr session.
  */
-export function listTabs(): HerdrTab[] {
-  const res = runHerdr(["tab", "list"]);
+export async function listTabs(): Promise<HerdrTab[]> {
+  const res = await runHerdr(["tab", "list"]);
   if (!res.ok) return [];
   try {
     const data = JSON.parse(res.stdout);
@@ -48,8 +56,8 @@ export function listTabs(): HerdrTab[] {
 /**
  * Closes a Herdr tab by ID.
  */
-export function closeTab(tabId: string): boolean {
-  const res = runHerdr(["tab", "close", tabId]);
+export async function closeTab(tabId: string): Promise<boolean> {
+  const res = await runHerdr(["tab", "close", tabId]);
   return res.ok;
 }
 
@@ -85,7 +93,7 @@ export async function spawnWorker(options: SpawnWorkerOptions): Promise<WorkerRe
   });
 
   // Step 1: Create Herdr Tab
-  const createRes = runHerdr([
+  const createRes = await runHerdr([
     "tab",
     "create",
     "--workspace",
@@ -151,7 +159,7 @@ export async function spawnWorker(options: SpawnWorkerOptions): Promise<WorkerRe
   let started = false;
   let startErr = "";
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const startRes = runHerdr(
+    const startRes = await runHerdr(
       [
         "agent",
         "start",
@@ -179,7 +187,7 @@ export async function spawnWorker(options: SpawnWorkerOptions): Promise<WorkerRe
   }
 
   if (!started) {
-    closeTab(tabId);
+    await closeTab(tabId);
     return {
       ok: false,
       name,
@@ -211,13 +219,13 @@ Return only the useful result to the parent inside this exact final envelope:
 
 Do not use HERDR_RESULT tags before your final answer. Do not include routine tool chatter in the envelope. Be concise unless the task itself requires detail.`;
 
-  const promptRes = runHerdr(
+  const promptRes = await runHerdr(
     ["agent", "prompt", name, workerEnvelopePrompt, "--wait", "--timeout", String(timeout)],
     timeout + 10000,
   );
 
   if (!promptRes.ok) {
-    if (options.close) closeTab(tabId);
+    if (options.close) await closeTab(tabId);
     return {
       ok: false,
       name,
@@ -232,11 +240,11 @@ Do not use HERDR_RESULT tags before your final answer. Do not include routine to
   }
 
   // Step 5: Read output
-  const readRes = runHerdr(["agent", "read", name, "--source", "recent-unwrapped", "--lines", String(lines)]);
+  const readRes = await runHerdr(["agent", "read", name, "--source", "recent-unwrapped", "--lines", String(lines)]);
   const rawOutput = readRes.stdout;
 
   if (options.raw) {
-    if (options.close) closeTab(tabId);
+    if (options.close) await closeTab(tabId);
     return {
       ok: true,
       name,
@@ -269,7 +277,7 @@ Do not use HERDR_RESULT tags before your final answer. Do not include routine to
   }
 
   if (options.close) {
-    closeTab(tabId);
+    await closeTab(tabId);
   }
 
   return {

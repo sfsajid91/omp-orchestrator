@@ -228,7 +228,7 @@ export default function herdrOrchestratorExtension(pi: OMPExtensionAPI): void {
     description: "List all active tabs and running worker agents in the current Herdr workspace.",
     parameters: Type.Object({}),
     execute: async () => {
-      const tabs = listTabs();
+      const tabs = await listTabs();
       return {
         content: [
           {
@@ -251,7 +251,7 @@ export default function herdrOrchestratorExtension(pi: OMPExtensionAPI): void {
     }),
     execute: async (_toolCallId: string, rawArgs: unknown) => {
       const args = (rawArgs && typeof rawArgs === "object" ? rawArgs : {}) as CloseWorkerArgs;
-      const closed = closeTab(args.tab_id);
+      const closed = await closeTab(args.tab_id);
       return {
         content: [
           {
@@ -285,7 +285,7 @@ export default function herdrOrchestratorExtension(pi: OMPExtensionAPI): void {
   pi.registerCommand("herdr:workers", {
     description: "List active Herdr tabs and worker status",
     handler: async (_args, ctx) => {
-      const tabs = listTabs();
+      const tabs = await listTabs();
       if (tabs.length === 0) {
         ctx.ui?.notify?.("No active Herdr tabs found.", "info");
         return;
