@@ -37,7 +37,6 @@ export interface TaskArtifact {
   content?: unknown;
   sizeBytes?: number;
 }
-
 export interface TaskRecord {
   taskId: string;
   runId?: string;
@@ -55,6 +54,8 @@ export interface TaskRecord {
   worktreePath?: string;
   worktreeBranch?: string;
   closeOnComplete?: boolean;
+  timeoutMs?: number;
+  deadlineAt?: number;
   createdAt: number;
   startedAt?: number;
   completedAt?: number;
