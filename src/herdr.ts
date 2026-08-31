@@ -1,88 +1,144 @@
-import { execFile } from "node:child_process";
-import { createDefaultTitle, extractEnvelope, sanitizeAgentName } from "./envelope.js";
-import { resolveRoute } from "./models.js";
-import type { HerdrTab, SpawnWorkerOptions, WorkerResult } from "./types.js";
+import { execFile } from 'node:child_process';
+import { createDefaultTitle, parseResultEnvelope, sanitizeAgentName } from './envelope.js';
+import { resolveRoute } from './models.js';
+import { createTask, generateTaskId, updateTask } from './store.js';
+import type { HerdrTab, SpawnWorkerOptions, TaskRecord, WorkerResult } from './types.js';
+import { createWorktree, removeWorktree } from './worktree.js';
 
-/**
- * Checks if the current process is running inside Herdr.
- */
+export { cancelWorkerTask, pollWorkerTask, submitWorkerTask } from './tasks.js';
+
+type HerdrResult = { ok: boolean; stdout: string; stderr: string; error?: string };
+
 export function isHerdrAvailable(): boolean {
-  return process.env.HERDR_ENV === "1" && Boolean(process.env.HERDR_WORKSPACE_ID);
+  return process.env.HERDR_ENV === '1' && Boolean(process.env.HERDR_WORKSPACE_ID);
 }
 
-function runHerdr(
+export function runHerdr(
   args: string[],
-  timeout = 30000,
-): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> {
-  return new Promise((resolve) => {
-    execFile(
-      "herdr",
-      args,
-      { encoding: "utf-8", timeout, maxBuffer: 10 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        const output = stdout.trim();
-        const diagnostics = stderr.trim();
-        if (!error) {
-          resolve({ ok: true, stdout: output, stderr: diagnostics });
-          return;
-        }
-        const detail = diagnostics || output || error.message;
-        const code = typeof error.code === "number" ? `herdr exited with code ${error.code}` : "herdr command failed";
-        resolve({
-          ok: false,
-          stdout: output,
-          stderr: diagnostics,
-          error: `${code}: ${detail}`,
-        });
-      },
-    );
-  });
+  options?: { timeout?: number; signal?: AbortSignal },
+): Promise<HerdrResult> {
+  const { promise, resolve } = Promise.withResolvers<HerdrResult>();
+  if (options?.signal?.aborted) {
+    resolve({ ok: false, stdout: '', stderr: '', error: 'Aborted by signal' });
+    return promise;
+  }
+
+  let onAbort: (() => void) | undefined;
+  const child = execFile(
+    'herdr',
+    args,
+    { encoding: 'utf-8', timeout: options?.timeout ?? 30000, maxBuffer: 10 * 1024 * 1024 },
+    (err, stdout, stderr) => {
+      if (options?.signal && onAbort) {
+        options.signal.removeEventListener('abort', onAbort);
+      }
+      const out = (stdout || '').trim();
+      const diag = (stderr || '').trim();
+      if (!err) {
+        resolve({ ok: true, stdout: out, stderr: diag });
+        return;
+      }
+      const code = typeof err.code === 'number' ? `herdr exited ${err.code}` : 'herdr failed';
+      resolve({
+        ok: false,
+        stdout: out,
+        stderr: diag,
+        error: `${code}: ${diag || out || err.message}`,
+      });
+    },
+  );
+
+  if (options?.signal) {
+    onAbort = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore kill errors
+      }
+    };
+    options.signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  return promise;
 }
 
-/**
- * Lists all active tabs in the current Herdr session.
- */
 export async function listTabs(): Promise<HerdrTab[]> {
-  const res = await runHerdr(["tab", "list"]);
+  const res = await runHerdr(['tab', 'list']);
   if (!res.ok) return [];
   try {
-    const data = JSON.parse(res.stdout);
-    return data.result?.tabs || [];
+    return JSON.parse(res.stdout).result?.tabs || [];
   } catch {
     return [];
   }
 }
 
-/**
- * Closes a Herdr tab by ID.
- */
 export async function closeTab(tabId: string): Promise<boolean> {
-  const res = await runHerdr(["tab", "close", tabId]);
-  return res.ok;
+  return (await runHerdr(['tab', 'close', tabId])).ok;
 }
 
-/**
- * Spawns an isolated OMP worker in a dedicated Herdr tab.
- */
+async function cleanup(
+  task: {
+    tabId?: string;
+    worktreePath?: string;
+    worktreeBranch?: string;
+    cwd?: string;
+    closeOnComplete?: boolean;
+  },
+  deleteBranch: boolean,
+): Promise<void> {
+  if (task.tabId && (task.closeOnComplete ?? true)) {
+    await closeTab(task.tabId);
+  }
+  if (task.worktreePath) {
+    await removeWorktree(task.worktreePath, {
+      repoRoot: task.cwd,
+      deleteBranch,
+      branchName: task.worktreeBranch,
+    });
+  }
+}
+
 export async function spawnWorker(options: SpawnWorkerOptions): Promise<WorkerResult> {
+  const taskId = options.taskId || generateTaskId();
+  const repoCwd = options.cwd || process.cwd();
+  const title = options.title || createDefaultTitle(options.prompt);
+  const name = options.name || sanitizeAgentName(title);
+  const timeoutMs = options.timeout ?? 300000;
+
   if (!isHerdrAvailable()) {
     return {
       ok: false,
-      name: options.name || "unknown",
-      title: options.title || "unnamed",
-      model: options.model || "unknown",
-      result: "",
-      error: "Herdr is unavailable (HERDR_ENV!=1 or HERDR_WORKSPACE_ID missing).",
+      taskId,
+      name,
+      title,
+      model: options.model || 'unknown',
+      result: '',
+      error: 'Herdr is unavailable.',
     };
   }
 
-  const workspaceId = process.env.HERDR_WORKSPACE_ID!;
-  const cwd = options.cwd || process.cwd();
-  const title = options.title || createDefaultTitle(options.prompt);
-  const name = options.name || sanitizeAgentName(title);
-  const timeout = options.timeout ?? 300000;
-  const startTimeout = options.startTimeout ?? 30000;
-  const lines = options.lines ?? 300;
+  let effectiveCwd = repoCwd;
+  let worktreePath: string | undefined;
+  let worktreeBranch: string | undefined;
+
+  if (options.worktree) {
+    try {
+      const wt = await createWorktree({ taskId, repoRoot: repoCwd });
+      effectiveCwd = wt.worktreePath;
+      worktreePath = wt.worktreePath;
+      worktreeBranch = wt.branchName;
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        taskId,
+        name,
+        title,
+        model: options.model || 'unknown',
+        result: '',
+        error: `Worktree failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
 
   const route = resolveRoute({
     lane: options.lane,
@@ -91,197 +147,214 @@ export async function spawnWorker(options: SpawnWorkerOptions): Promise<WorkerRe
     thinking: options.thinking,
     prompt: options.prompt,
   });
-
-  // Step 1: Create Herdr Tab
-  const createRes = await runHerdr([
-    "tab",
-    "create",
-    "--workspace",
-    workspaceId,
-    "--cwd",
-    cwd,
-    "--label",
+  const createdAt = Date.now();
+  const record: TaskRecord = {
+    taskId,
     title,
-    "--no-focus",
-  ]);
+    prompt: options.prompt,
+    state: 'running',
+    lane: route.lane,
+    role: route.role,
+    model: route.model,
+    thinking: route.thinking,
+    cwd: repoCwd,
+    worktreePath,
+    worktreeBranch,
+    closeOnComplete: options.close,
+    timeoutMs,
+    deadlineAt: createdAt + timeoutMs,
+    createdAt,
+    startedAt: createdAt,
+  };
+  await createTask(record);
 
-  if (!createRes.ok) {
-    return {
-      ok: false,
-      name,
+  const created = await runHerdr(
+    [
+      'tab',
+      'create',
+      '--workspace',
+      process.env.HERDR_WORKSPACE_ID || '',
+      '--cwd',
+      effectiveCwd,
+      '--label',
       title,
-      model: route.model,
-      thinking: route.thinking,
-      result: "",
-      error: `Failed to create Herdr tab: ${createRes.error || createRes.stderr}`,
-    };
-  }
+      '--no-focus',
+    ],
+    { signal: options.signal },
+  );
 
-  let tabId = "";
-  let paneId = "";
+  let tabId = '';
+  let paneId = '';
   try {
-    const parsed = JSON.parse(createRes.stdout);
-    tabId = parsed.result?.tab?.tab_id;
-    paneId = parsed.result?.root_pane?.pane_id;
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      name,
-      title,
-      model: route.model,
-      thinking: route.thinking,
-      result: "",
-      error: `Failed to parse Herdr tab response: ${message}`,
-    };
+    const res = JSON.parse(created.stdout).result;
+    tabId = res?.tab?.tab_id || '';
+    paneId = res?.root_pane?.pane_id || '';
+  } catch {
+    // Parse error
   }
 
-  if (!tabId || !paneId) {
-    return {
-      ok: false,
-      name,
-      title,
-      model: route.model,
-      thinking: route.thinking,
-      result: "",
-      error: "Herdr did not return tab or root pane ID.",
-    };
-  }
-  // Step 2: Assemble OMP args
-  const ompArgs = ["--model", route.model];
-  if (route.thinking) {
-    ompArgs.push("--thinking", route.thinking);
-  }
-  if (!options.saveSession) {
-    ompArgs.push("--no-session");
-  }
-  // Step 3: Start Agent with retries
-  let started = false;
-  let startErr = "";
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const startRes = await runHerdr(
-      [
-        "agent",
-        "start",
-        name,
-        "--kind",
-        "omp",
-        "--pane",
-        paneId,
-        "--timeout",
-        String(startTimeout),
-        "--",
-        ...ompArgs,
-      ],
-      startTimeout + 5000,
+  if (!created.ok || !tabId || !paneId) {
+    const err = created.error || 'Failed to create Herdr tab/pane';
+    await cleanup(
+      { tabId, worktreePath, worktreeBranch, cwd: repoCwd, closeOnComplete: true },
+      true,
     );
+    await updateTask(taskId, { state: 'failed', completedAt: Date.now(), error: err });
+    return { ok: false, taskId, name, title, model: route.model, result: '', error: err };
+  }
 
-    if (startRes.ok) {
+  await updateTask(taskId, { tabId, paneId, agentName: name });
+
+  const ompArgs = ['--model', route.model];
+  if (route.thinking) ompArgs.push('--thinking', route.thinking);
+  if (!options.saveSession) ompArgs.push('--no-session');
+
+  let started = false;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (options.signal?.aborted) break;
+    const res = await runHerdr(
+      ['agent', 'start', name, '--kind', 'omp', '--pane', paneId, '--', ...ompArgs],
+      {
+        timeout: (options.startTimeout ?? 30000) + 5000,
+        signal: options.signal,
+      },
+    );
+    if (res.ok) {
       started = true;
       break;
     }
-    startErr = startRes.error || startRes.stderr;
-    const { promise: retryPromise, resolve: retryResolve } = Promise.withResolvers<void>();
-    setTimeout(retryResolve, 400);
-    await retryPromise;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 400);
+    await promise;
   }
 
-  if (!started) {
-    await closeTab(tabId);
+  if (!started || options.signal?.aborted) {
+    const err = options.signal?.aborted ? 'Aborted by signal' : 'Failed to start agent';
+    await cleanup(
+      { tabId, worktreePath, worktreeBranch, cwd: repoCwd, closeOnComplete: true },
+      true,
+    );
+    await updateTask(taskId, {
+      state: options.signal?.aborted ? 'canceled' : 'failed',
+      completedAt: Date.now(),
+      error: err,
+    });
     return {
       ok: false,
+      taskId,
       name,
       title,
       tabId,
       paneId,
       model: route.model,
-      thinking: route.thinking,
-      result: "",
-      error: `Failed to start OMP in tab ${tabId}: ${startErr}`,
+      result: '',
+      error: err,
     };
   }
 
-  // OMP can report the pane as idle while its model/MCP startup is still settling.
-  const { promise: settlePromise, resolve: settleResolve } = Promise.withResolvers<void>();
-  setTimeout(settleResolve, 6000);
-  await settlePromise;
+  const { promise: pSettle, resolve: rSettle } = Promise.withResolvers<void>();
+  setTimeout(rSettle, 3500);
+  await pSettle;
 
-  // Step 4: Prompt agent
-  const workerEnvelopePrompt = `You are an isolated delegated OMP worker. Work independently in the current repository.
-
-Task:
-${options.prompt}
-
-Return only the useful result to the parent inside this exact final envelope:
-<HERDR_RESULT>
-...final result...
-</HERDR_RESULT>
-
-Do not use HERDR_RESULT tags before your final answer. Do not include routine tool chatter in the envelope. Be concise unless the task itself requires detail.`;
-
-  const promptRes = await runHerdr(
-    ["agent", "prompt", name, workerEnvelopePrompt, "--wait", "--timeout", String(timeout)],
-    timeout + 10000,
+  const promptText = `You are an isolated delegated OMP worker. Work independently in the current repository.\n\nTask:\n${options.prompt}\n\nReturn your final answer inside this exact envelope:\n<HERDR_RESULT>\n...final result...\n</HERDR_RESULT>`;
+  const prompted = await runHerdr(
+    ['agent', 'prompt', name, promptText, '--wait', '--timeout', String(timeoutMs)],
+    {
+      timeout: timeoutMs + 10000,
+      signal: options.signal,
+    },
   );
 
-  if (!promptRes.ok) {
-    if (options.close) await closeTab(tabId);
+  if (!prompted.ok) {
+    const err = prompted.error || 'Worker prompt failed';
+    await cleanup(
+      {
+        tabId,
+        worktreePath,
+        worktreeBranch,
+        cwd: repoCwd,
+        closeOnComplete: Boolean(options.close),
+      },
+      true,
+    );
+    await updateTask(taskId, {
+      state: options.signal?.aborted ? 'canceled' : 'failed',
+      completedAt: Date.now(),
+      error: err,
+    });
     return {
       ok: false,
+      taskId,
       name,
       title,
       tabId,
       paneId,
       model: route.model,
-      thinking: route.thinking,
-      result: "",
-      error: `Prompt failed or timed out: ${promptRes.error || promptRes.stderr}`,
+      result: '',
+      error: err,
     };
   }
 
-  // Step 5: Read output
-  const readRes = await runHerdr(["agent", "read", name, "--source", "recent-unwrapped", "--lines", String(lines)]);
-  const rawOutput = readRes.stdout;
+  const output = (
+    await runHerdr(
+      [
+        'agent',
+        'read',
+        name,
+        '--source',
+        'recent-unwrapped',
+        '--lines',
+        String(options.lines ?? 300),
+      ],
+      { signal: options.signal },
+    )
+  ).stdout;
+  const parsed = options.raw ? { summary: output, artifacts: [] } : parseResultEnvelope(output);
 
-  if (options.raw) {
-    if (options.close) await closeTab(tabId);
-    return {
-      ok: true,
-      name,
-      title,
-      tabId,
-      paneId,
-      lane: route.lane,
-      role: route.role,
-      model: route.model,
-      thinking: route.thinking,
-      result: rawOutput,
-    };
-  }
-
-  const extracted = extractEnvelope(rawOutput);
-  if (!extracted) {
+  if (!parsed) {
+    await cleanup(
+      {
+        tabId,
+        worktreePath,
+        worktreeBranch,
+        cwd: repoCwd,
+        closeOnComplete: Boolean(options.close),
+      },
+      true,
+    );
+    await updateTask(taskId, {
+      state: 'failed',
+      completedAt: Date.now(),
+      error: 'Worker produced no result envelope',
+    });
     return {
       ok: false,
+      taskId,
       name,
       title,
       tabId,
       paneId,
-      lane: route.lane,
-      role: route.role,
       model: route.model,
-      thinking: route.thinking,
-      result: rawOutput,
-      error: `Worker completed but produced no <HERDR_RESULT> envelope. Inspect tab ${tabId} or run: herdr agent read ${name}`,
+      result: output,
+      error: 'Worker produced no result envelope',
     };
   }
 
-  if (options.close) {
-    await closeTab(tabId);
-  }
+  // Preserve worktree branch on successful run
+  await cleanup(
+    { tabId, worktreePath, worktreeBranch, cwd: repoCwd, closeOnComplete: Boolean(options.close) },
+    false,
+  );
+  await updateTask(taskId, {
+    state: 'succeeded',
+    completedAt: Date.now(),
+    resultSummary: parsed.summary,
+    artifacts: parsed.artifacts,
+  });
 
   return {
     ok: true,
+    taskId,
     name,
     title,
     tabId,
@@ -290,6 +363,8 @@ Do not use HERDR_RESULT tags before your final answer. Do not include routine to
     role: route.role,
     model: route.model,
     thinking: route.thinking,
-    result: extracted,
+    worktreePath,
+    result: parsed.summary,
+    artifacts: parsed.artifacts,
   };
 }
